@@ -2670,8 +2670,10 @@ class ResidentPrefix:
         # (the new prompt shares it): pinning that head too held the same session twice -- 3.8 GiB
         # of pin beside 4 GiB of park in the 2026-10-01 gate. The pin stays the compaction's (and
         # any replacement the park did not take).
-        if (self.pin_budget and self.valid > keep and self.stats["parks"] == parked
-                and not spilled):
+        # a resident too long for the RAM park goes to the disk (spilled) and was left unpinned:
+        # pin its head too, so the next conversation sharing the head has a pin to resume from
+        if (self.pin_budget and self.valid > keep
+                and (spilled or self.stats["parks"] == parked)):
             self._pin(eng, drafter, keep)
         self._cut(keep)
         self.tokens = list(ids)
@@ -2851,8 +2853,14 @@ class ResidentPrefix:
         itself -- its tool block and system text, a compaction, a new day's date line -- and the
         smallest-gap rule alone thins it out as the conversation grows: at 200k tokens the lowest
         surviving anchor sat above a 5k tool block, and the pin had nothing to offer."""
+        if not self.pin_budget:
+            # a slot without a pin (a side slot): keep the 4,096-token grid lines of the head
+            # (up to 32,768) through eviction, so a new conversation sharing the agent system
+            # prompt finds its 28,672/32,768 anchor still resident
+            step = 4096
+            return self.chunk > 0 and b % step == 0 and b <= step * self.pin_anchor_max
         step = 4 * self.chunk
-        return bool(self.pin_budget) and b % step == 0 and b <= step * self.pin_anchor_max
+        return b % step == 0 and b <= step * self.pin_anchor_max
 
     def _evict_one(self) -> None:
         """Drop the anchor whose removal leaves the smallest gap, never one of the newest

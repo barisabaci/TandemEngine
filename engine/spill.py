@@ -992,6 +992,10 @@ class SessionSpill:
         views = _kv_views(eng, drafter)
         layout = _layout(views)
         keep = sorted(anchors)[-int(self.cfg["anchors"]):]
+        # keep the head grid lines (every 4,096 tokens up to 32,768) as well: a restored prompt
+        # then still has its head anchors and a new conversation sharing the agent system
+        # prompt resumes at 28,672/32,768 instead of 0
+        keep = sorted(set(keep) | {b for b in anchors if b > 0 and b % 4096 == 0 and b <= 4096 * 8})
         per_row = sum(dc._row_bytes(t, ax) for t, ax in views)
         state = state_now(eng)
         offs, anc_payload = dc._sections([dc._nb(t) for t in state])
