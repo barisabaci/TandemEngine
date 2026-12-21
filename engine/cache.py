@@ -72,6 +72,7 @@ import os
 import struct
 import threading
 import time
+import weakref
 from collections import OrderedDict, deque
 
 import torch
@@ -1711,6 +1712,25 @@ PROMPT_END = _S.get("PROMPT_END") == "1"
 END_REREAD = _S.get("END_REREAD") == "1"
 
 
+#: ba937c86: every resident prefix (slot 0's and the side slots') shares ONE cap on the bytes its pinned
+#: head takes (`PIN_TOTAL_CAP`, 0 = no shared cap) and none pins when it would leave the box under
+#: `PIN_AVAIL_FLOOR` of MemAvailable; a refused pin is only counted (`refused_pin`), never an error.
+PIN_TOTAL_CAP = 0
+PIN_AVAIL_FLOOR = 20 << 30
+_PIN_PEERS: "weakref.WeakSet" = weakref.WeakSet()
+
+
+def _mem_available() -> int:
+    try:
+        with open("/proc/meminfo") as f:
+            for ln in f:
+                if ln.startswith("MemAvailable:"):
+                    return int(ln.split()[1]) * 1024
+    except OSError:
+        pass
+    return 1 << 62
+
+
 class ResidentPrefix:
     """The live KV buffer used as the prefix cache, with the recurrent state at a few boundaries.
 
@@ -1904,6 +1924,8 @@ class ResidentPrefix:
         self.capturing = False             # this request's prefill may add anchors
         # the pinned head of an earlier prompt: rows [0, pin_rows) of every view, and anchors
         self.pin_budget = int(pin_bytes)
+        self.side = False                  # ba937c86: set on a side slot's prefix (server/app.py `_side_resident`)
+        _PIN_PEERS.add(self)
         self.pin_anchor_max = max(1, int(pin_anchors))
         self.pin_tokens: list[int] = []
         self.pin_rows = 0
@@ -2950,12 +2972,19 @@ class ResidentPrefix:
         per_row = sum(t.numel() // t.shape[ax] * t.element_size() for t, ax in views)
         ab = self._anchor_bytes or eng.cost().section_bytes
         heads = sorted(b for b in self.anchors if b <= self.valid)
+        self.stats["pin_try"] = self.stats.get("pin_try", 0) + 1
+        if not heads:
+            self.stats["pin_no_anchor"] = self.stats.get("pin_no_anchor", 0) + 1
         best = 0
         for j, b in enumerate(heads):
             k = min(j + 1, self.pin_anchor_max)
             if b * per_row + k * ab <= self.pin_budget:
                 best = b
         if best < keep + self.chunk:
+            self.stats["pin_short"] = self.stats.get("pin_short", 0) + 1
+            self.stats["pin_last"] = {"heads": heads[-6:], "n_heads": len(heads), "keep": int(keep), "valid": int(self.valid),
+                                      "best": int(best), "chunk": int(self.chunk), "anchors": len(self.anchors),
+                                      "per_row": int(per_row), "ab": int(ab), "budget": int(self.pin_budget)}
             return
         if self.pin_rows and self.pin_tokens[:best] == self.tokens[:best]:
             return                         # the same head is already pinned
@@ -2979,6 +3008,12 @@ class ResidentPrefix:
             if self._pin_bufs is not None:
                 # the old head's rows go: the new head is a longer copy of it or another prompt's
                 self._drop_pin(rows_only=True)
+            need = size * per_row + spare * ab
+            others = sum(p.pin_bytes for p in list(_PIN_PEERS) if p is not self)
+            if ((PIN_TOTAL_CAP and others + need > PIN_TOTAL_CAP)
+                    or _mem_available() - need < PIN_AVAIL_FLOOR):
+                self.stats["refused_pin"] += 1
+                return
             if self.mem is not None and not self.mem.admit("pin", size * per_row + spare * ab):
                 self.stats["refused_pin"] += 1
                 return
@@ -3599,6 +3634,16 @@ class ResidentPrefix:
     def pend_bytes(self) -> int:
         return sum(_nbytes(x) for x in (self._pend_bufs or ()))
 
+    def _side_pin_report(self) -> dict:
+        """ba937c86: the side slots' pins together (the stats above are this prefix's own, slot 0's)."""
+        side = [p for p in list(_PIN_PEERS) if p is not self and getattr(p, "side", False)]
+        keys = ("pins", "pin_hits", "pin_tokens_reused", "pin_refused", "refused_pin", "pin_try", "pin_no_anchor", "pin_short")
+        out = {k: sum(int(p.stats.get(k, 0)) for p in side) for k in keys}
+        out["pin_last"] = [p.stats["pin_last"] for p in side if p.stats.get("pin_last")][:4]
+        out.update(slots=len(side), pin_bytes=sum(p.pin_bytes for p in side),
+                   total_cap=PIN_TOTAL_CAP, total_bytes=sum(p.pin_bytes for p in list(_PIN_PEERS)))
+        return out
+
     def owners(self) -> dict:
         """SPD-257: the bytes this prefix holds, by part, for the engine's memory report by owner:
         anchors in use and free, the end anchor's buffers (reserved or asked for), the last prompt's
@@ -3621,6 +3666,7 @@ class ResidentPrefix:
                 "bytes": self.bytes, "chunk": self.chunk, "tail": self.tail,
                 "pin_budget": self.pin_budget, "pin_rows": self.pin_rows,
                 "pin_bytes": self.pin_bytes,
+                "side_pin": self._side_pin_report(),
                 "pin_anchor_list": sorted(self.pin_anchors),
                 "anchor_pool_bytes": self.anchor_bytes, "stash_bytes": self.stash_bytes,
                 "guest_max": self.guest_max, "owner": _short(self.owner),

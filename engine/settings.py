@@ -246,6 +246,8 @@ KNOBS: dict[str, tuple] = {
     'SIDE_HOME_WAIT_S': ('10', 'server/app.py'),
     'SIDE_RESIDENT_GB': ('0.5', 'server/app.py'),
     'SIDE_STASH_GB': ('1.0', 'server/app.py'),
+    'SIDE_PIN_GB': ('2.0', 'server/app.py'),
+    'PIN_TOTAL_GB': ('8.0', 'server/app.py'),
     # SPD-257: the end anchor's buffers are each resident prefix's own from the load (off: asked of the policy)
     'END_RESERVE': ('on', 'server/app.py'),
     # SPD-257: a side slot's guest chat becomes the slot's conversation at its end (off: its end is not kept)

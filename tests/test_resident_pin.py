@@ -260,6 +260,25 @@ def test_the_longest_boundary_under_the_cap_is_the_one_chosen():
     assert cache.StateStore(BIG, chunk=CH).boundaries(eng, None, 0, 300, CH) is None
 
 
+def test_the_pin_total_cap_refuses_a_pin_the_other_slots_leave_no_room_for():
+    """ba937c86: the pins of every resident prefix share `cache.PIN_TOTAL_CAP`; a pin over it is only counted."""
+    old = cache.PIN_TOTAL_CAP
+    try:
+        eng_a, eng_b = fresh(), fresh()
+        res_a, res_b = resident(eng_a, pin_rows=160), resident(eng_b, pin_rows=160)
+        res_b.side = True
+        conversation(eng_a, res_a)
+        cache.PIN_TOTAL_CAP = res_a.pin_budget + 1                       # room for slot A's pin only
+        compaction(eng_a, res_a)
+        assert res_a.stats["pins"] == 1 and res_a.pin_bytes > 0, res_a.report()
+        conversation(eng_b, res_b)
+        compaction(eng_b, res_b)
+        assert res_b.stats["pins"] == 0 and res_b.stats["refused_pin"] == 1, res_b.report()
+        assert res_a.report()["side_pin"]["refused_pin"] == 1
+    finally:
+        cache.PIN_TOTAL_CAP = old
+
+
 if __name__ == "__main__":
     passed = 0
     for name, fn in sorted(globals().items()):

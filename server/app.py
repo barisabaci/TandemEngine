@@ -1195,6 +1195,9 @@ SIDE_SLOT0_WAIT_S = float(_S.get("SIDE_SLOT0_WAIT_S") or 3.0)
 #: its conversation under a guest (GB), with the end anchor on when slot 0's is
 SIDE_RESIDENT_GB = float(_S.get("SIDE_RESIDENT_GB") or 0.5)
 SIDE_STASH_GB = float(_S.get("SIDE_STASH_GB") or 1.0)
+#: ba937c86: a side slot's own pinned head budget (GB; 0 = none, as before) and the one cap all slots' pins share
+SIDE_PIN_GB = float(_S.get("SIDE_PIN_GB") or 2.0)
+PIN_TOTAL_GB = float(_S.get("PIN_TOTAL_GB") or 8.0)
 
 #: Idle maintenance thresholds (QSE_* env knobs; <= 0 disables):
 #: STASH_IDLE_S settles stale guest stashes and sheds idle stash buffers; KV_OLDER_IDLE_S evicts dead older
@@ -15648,6 +15651,7 @@ def _load_caches(a, eng, tok, drafter, rcache) -> dict:
     # cache's whole buffer against the peak) only under expandable segments: without them the policy as before
     mem.pools_probe = cache.TorchPools() if capture_lock.alloc_expandable() else None
     mem.strict = PEAK_STRICT               # SRV-775: the strict peak's gates all take the policy's lock
+    cache.PIN_TOTAL_CAP = int(PIN_TOTAL_GB * gib)   # ba937c86
     cache.WINDOW_GRANT = _window_grant      # SPD-249: a layer-major window asks the policy for its bytes
     pin = int(a.resident_pin_gb * gib) if resident_on else 0
     store = cache.StateStore(budget, chunk=a.prefix_chunk,
@@ -16076,12 +16080,13 @@ def _side_resident(a, tok):
     # the slot holds survives it through the stash whatever its length
     res = cache.ResidentPrefix(int(gb * gib), int(a.prefix_chunk), tail=a.resident_tail,
                                stash_bytes=_side_stash_bytes(a, res0),
-                               guest_max=a.resident_guest_max, guest_frac=1.0, pin_bytes=0,
+                               guest_max=a.resident_guest_max, guest_frac=1.0, pin_bytes=int(SIDE_PIN_GB * gib),
                                park_bytes=0, mem=mem, end=res0.end_on,
                                chat_first=bool(getattr(res0, "chat_first", False)),     # SRV-907, as slot 0's
                                guest_store=bool(getattr(res0, "guest_store", False)),   # SRV-905, as slot 0's
                                end_reread=bool(getattr(res0, "end_reread", False)),     # as slot 0's
                                grid_only=bool(getattr(res0, "grid_only", False)))       # as slot 0's
+    res.side = True                       # ba937c86: counted in the stats' `side_pin`
     res.glue = glue_ids(tok)
     res.keeper = _keep_parent             # ENG-371: a parent's rows to the NVMe before they go
     if mem is not None:
